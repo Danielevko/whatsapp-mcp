@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,7 +31,11 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/encoding/protojson"
 )
+
+// sendTimedOut is set by sendWhatsAppMessage when the WhatsApp call hit its deadline.
+var sendTimedOut atomic.Bool
 
 // Message represents a chat message for our client
 type Message struct {
@@ -185,7 +191,59 @@ func extractTextContent(msg *waProto.Message) string {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
+	if m := msg.GetInteractiveMessage(); m != nil {
+		t := "[interactive] " + m.GetHeader().GetTitle() + "\n" + m.GetBody().GetText() + "\n" + m.GetFooter().GetText()
+		if nf := m.GetNativeFlowMessage(); nf != nil {
+			for _, b := range nf.GetButtons() {
+				t += "\n[button " + b.GetName() + "] " + b.GetButtonParamsJSON()
+			}
+		}
+		return t
+	}
+	if m := msg.GetListMessage(); m != nil {
+		t := "[list] " + m.GetTitle() + "\n" + m.GetDescription() + "\n(" + m.GetButtonText() + ")"
+		for _, sec := range m.GetSections() {
+			t += "\n# " + sec.GetTitle()
+			for _, r := range sec.GetRows() {
+				t += "\n- " + r.GetTitle() + " | " + r.GetDescription() + " | id=" + r.GetRowID()
+			}
+		}
+		return t
+	}
+	if m := msg.GetButtonsMessage(); m != nil {
+		t := "[buttons] " + m.GetContentText() + "\n" + m.GetFooterText()
+		for _, b := range m.GetButtons() {
+			t += "\n- " + b.GetButtonText().GetDisplayText() + " | id=" + b.GetButtonID()
+		}
+		return t
+	}
+	if m := msg.GetTemplateMessage(); m != nil {
+		if b, err := protojson.Marshal(m); err == nil {
+			return "[template] " + string(b)
+		}
+	}
+	for _, inner := range []*waProto.Message{
+		msg.GetEphemeralMessage().GetMessage(), msg.GetViewOnceMessage().GetMessage(),
+		msg.GetViewOnceMessageV2().GetMessage(), msg.GetDocumentWithCaptionMessage().GetMessage(),
+	} {
+		if inner != nil {
+			if t := extractTextContent(inner); t != "" {
+				return t
+			}
+		}
+	}
+	if msg.GetProtocolMessage() != nil || msg.GetSenderKeyDistributionMessage() != nil || msg.GetReactionMessage() != nil {
+		return ""
+	}
+	if msg.GetImageMessage() != nil || msg.GetVideoMessage() != nil || msg.GetAudioMessage() != nil || msg.GetDocumentMessage() != nil || msg.GetStickerMessage() != nil {
+		return ""
+	}
+	if b, err := protojson.Marshal(msg); err == nil && len(b) > 2 {
+		if len(b) > 3000 {
+			b = b[:3000]
+		}
+		return "[raw] " + string(b)
+	}
 	return ""
 }
 
@@ -284,7 +342,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		upCtx, upCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		resp, err := client.Upload(upCtx, mediaData, mediaType)
+		upCancel()
+		if err != nil && errors.Is(err, context.DeadlineExceeded) {
+			sendTimedOut.Store(true)
+		}
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
@@ -370,7 +433,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer sendCancel()
+	_, err = client.SendMessage(sendCtx, recipientJID, msg)
+	if err != nil && (errors.Is(err, context.DeadlineExceeded) || sendCtx.Err() != nil) {
+		sendTimedOut.Store(true)
+		return false, fmt.Sprintf("Send timed out after 30s (connection stale; bridge is reconnecting). It was probably NOT delivered: check the chat before resending. Error: %v", err)
+	}
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
@@ -442,6 +511,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		return
 	}
 
+	existedBefore := messageStore.MessageExists(msg.Info.ID, chatJID)
+
 	// Store message in database
 	err = messageStore.StoreMessage(
 		msg.Info.ID,
@@ -462,6 +533,21 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 	} else {
+		var alts []string
+		if !msg.Info.SenderAlt.IsEmpty() {
+			alts = append(alts, msg.Info.SenderAlt.ToNonAD().String())
+		}
+		if !msg.Info.RecipientAlt.IsEmpty() {
+			alts = append(alts, msg.Info.RecipientAlt.ToNonAD().String())
+		}
+		if !msg.Info.IsGroup {
+			alts = append(alts, msg.Info.Sender.ToNonAD().String())
+		}
+		notifyIfWatched(client, messageStore, watchedMsg{
+			ID: msg.Info.ID, ChatJID: chatJID, Sender: sender, Text: content, MediaType: mediaType,
+			FromMe: msg.Info.IsFromMe, Timestamp: msg.Info.Timestamp, Source: "live",
+		}, alts, existedBefore, logger)
+
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
 		direction := "←"
@@ -676,8 +762,8 @@ func extractDirectPathFromURL(url string) string {
 
 	pathPart := parts[1]
 
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
+	// Keep the query string: WhatsApp's oh/oe parameters are required, and
+	// stripping them makes the media server answer 403.
 
 	// Create proper direct path format
 	return "/" + pathPart
@@ -686,6 +772,53 @@ func extractDirectPathFromURL(url string) string {
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	// Handler for sending messages
+	http.HandleFunc("/api/button", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Recipient string `json:"recipient"`
+			ButtonID  string `json:"button_id"`
+			Text      string `json:"text"`
+			QuotedID  string `json:"quoted_id"`
+			QuotedSender string `json:"quoted_sender"`
+			Kind      string `json:"kind"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jid, err := types.ParseJID(req.Recipient)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		ctxInfo := &waProto.ContextInfo{StanzaID: proto.String(req.QuotedID)}
+		if req.QuotedSender != "" {
+			ctxInfo.Participant = proto.String(req.QuotedSender)
+		}
+		var m *waProto.Message
+		if req.Kind == "list" {
+			m = &waProto.Message{ListResponseMessage: &waProto.ListResponseMessage{
+				Title:             proto.String(req.Text),
+				ListType:          waProto.ListResponseMessage_SINGLE_SELECT.Enum(),
+				SingleSelectReply: &waProto.ListResponseMessage_SingleSelectReply{SelectedRowID: proto.String(req.ButtonID)},
+				ContextInfo:       ctxInfo,
+			}}
+		} else {
+			m = &waProto.Message{ButtonsResponseMessage: &waProto.ButtonsResponseMessage{
+				SelectedButtonID: proto.String(req.ButtonID),
+				Response:         &waProto.ButtonsResponseMessage_SelectedDisplayText{SelectedDisplayText: req.Text},
+				Type:             waProto.ButtonsResponseMessage_DISPLAY_TEXT.Enum(),
+				ContextInfo:      ctxInfo,
+			}}
+		}
+		resp, err := client.SendMessage(context.Background(), jid, m)
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "id": resp.ID})
+	})
+
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
@@ -713,8 +846,13 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
-		// Send the message
+		// Send the message (reconnect first if the link looks stale; fail fast on timeout)
+		ensureFreshConnection(client, waLog.Stdout("Client", "INFO", true))
+		sendTimedOut.Store(false)
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.MentionedJid)
+		if sendTimedOut.Load() {
+			noteSendTimeout(client, waLog.Stdout("Client", "INFO", true))
+		}
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -896,8 +1034,18 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	if err := messageStore.initWatchTables(); err != nil {
+		logger.Errorf("Failed to init watch tables: %v", err)
+	}
+	loadWatchList(logger)
+	loadTargets(logger)
+
+	// Force a reconnect after 75s of failed keepalives instead of the default 3 minutes.
+	whatsmeow.KeepAliveMaxFailTime = 75 * time.Second
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
+		trackConnectionEvent(evt)
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
@@ -912,6 +1060,12 @@ func main() {
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+
+		case *events.Disconnected:
+			logger.Warnf("Disconnected from WhatsApp (auto-reconnect will retry)")
+
+		case *events.KeepAliveRestored:
+			logger.Infof("Keepalive restored")
 		}
 	})
 
@@ -933,6 +1087,12 @@ func main() {
 			if evt.Event == "code" {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				// Also write the raw QR payload so it can be rendered as a PNG
+				if err := os.WriteFile("/workspace/whatsapp/qr.txt", []byte(evt.Code), 0644); err != nil {
+					logger.Errorf("Failed to write QR code file: %v", err)
+				} else {
+					fmt.Println("QR payload written to /workspace/whatsapp/qr.txt")
+				}
 			} else if evt.Event == "success" {
 				connected <- true
 				break
@@ -968,6 +1128,8 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
+	startResumeWatchdog(client, logger)
+	registerHealthEndpoint(client)
 	startRESTServer(client, messageStore, 8080)
 
 	// Create a channel to keep the main goroutine alive
@@ -1174,6 +1336,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
+				existedBefore := messageStore.MessageExists(msgID, chatJID)
 				err = messageStore.StoreMessage(
 					msgID,
 					chatJID,
@@ -1193,6 +1356,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
 					syncedCount++
+					notifyIfWatched(client, messageStore, watchedMsg{
+						ID: msgID, ChatJID: chatJID, Sender: sender, Text: content, MediaType: mediaType,
+						FromMe: isFromMe, Timestamp: timestamp, Source: "history_sync",
+					}, nil, existedBefore, logger)
 					// Log successful message storage
 					if mediaType != "" {
 						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",

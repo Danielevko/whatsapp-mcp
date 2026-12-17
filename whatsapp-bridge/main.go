@@ -21,11 +21,13 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
+	"rsc.io/qr"
 
 	"bytes"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -55,7 +57,7 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll("store", 0700); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
@@ -557,9 +559,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 		// Log based on message type
 		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			fmt.Printf("[%s] %s %s: [%s: %s]\n", timestamp, direction, sender, mediaType, filename)
 		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+			fmt.Printf("[%s] %s %s: [text message]\n", timestamp, direction, sender)
 		}
 	}
 }
@@ -680,7 +682,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
+	if err := os.MkdirAll(chatDir, 0700); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
@@ -844,7 +846,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Println("Received request to send message")
 
 		// Send the message (reconnect first if the link looks stale; fail fast on timeout)
 		ensureFreshConnection(client, waLog.Stdout("Client", "INFO", true))
@@ -853,7 +855,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		if sendTimedOut.Load() {
 			noteSendTimeout(client, waLog.Stdout("Client", "INFO", true))
 		}
-		fmt.Println("Message sent", success, message)
+		fmt.Println("Message sent", success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -975,7 +977,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
@@ -995,7 +997,7 @@ func main() {
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll("store", 0700); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
 	}
@@ -1018,6 +1020,12 @@ func main() {
 			return
 		}
 	}
+
+	// Identify as Chrome on Linux so phone-number pairing matches the
+	// display name passed to PairPhone; the whatsmeow defaults
+	// (UNKNOWN / "whatsmeow") get rejected by the phone.
+	store.DeviceProps.PlatformType = waProto.DeviceProps_CHROME.Enum()
+	store.DeviceProps.Os = proto.String("Linux")
 
 	// Create client instance
 	client := whatsmeow.NewClient(deviceStore, logger)
@@ -1082,18 +1090,30 @@ func main() {
 			return
 		}
 
-		// Print QR code for pairing with phone
+		// Print QR code for pairing with phone, and save a PNG copy for
+		// display on another screen. The PNG is a short-lived pairing
+		// secret: keep it private and delete it after pairing.
+		pairPhone := os.Getenv("WHATSAPP_PAIR_PHONE")
+		pairCodeRequested := false
 		for evt := range qrChan {
 			if evt.Event == "code" {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-				// Also write the raw QR payload so it can be rendered as a PNG
-				if err := os.WriteFile("/workspace/whatsapp/qr.txt", []byte(evt.Code), 0644); err != nil {
-					logger.Errorf("Failed to write QR code file: %v", err)
-				} else {
-					fmt.Println("QR payload written to /workspace/whatsapp/qr.txt")
+				if code, err := qr.Encode(evt.Code, qr.M); err == nil {
+					_ = os.WriteFile("store/pairing-qr.png", code.PNG(), 0600)
+				}
+				if pairPhone != "" && !pairCodeRequested {
+					pairCodeRequested = true
+					if pairCode, err := client.PairPhone(context.Background(), pairPhone, true, whatsmeow.PairClientChrome, "Chrome (Linux)"); err != nil {
+						logger.Errorf("Failed to generate pairing code: %v", err)
+					} else {
+						_ = os.WriteFile("store/pairing-code.txt", []byte(pairCode), 0600)
+						fmt.Println("Pairing code generated")
+					}
 				}
 			} else if evt.Event == "success" {
+				_ = os.Remove("store/pairing-qr.png")
+				_ = os.Remove("store/pairing-code.txt")
 				connected <- true
 				break
 			}
@@ -1297,7 +1317,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
+				logger.Infof("History message received, Media Type: %v", mediaType)
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
@@ -1362,11 +1382,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					}, nil, existedBefore, logger)
 					// Log successful message storage
 					if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
+						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s]",
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename)
 					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
+						logger.Infof("Stored message: [%s] %s -> %s: [text message]",
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID)
 					}
 				}
 			}

@@ -137,6 +137,10 @@ Claude can access the following tools to interact with WhatsApp:
 - **get_last_interaction**: Get the most recent message with a contact
 - **get_message_context**: Retrieve context around a specific message
 - **send_message**: Send a WhatsApp message to a specified phone number or group JID
+  - Pass `quoted_message_id` (shown by `list_messages` for every message) to send it as a
+    WhatsApp **reply** quoting that message in the same chat. `send_file` accepts it too.
+    If the ID is not found in that chat, nothing is sent. The response includes the sent
+    message's own `message_id`, so replies can be chained.
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the local file path

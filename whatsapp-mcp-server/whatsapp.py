@@ -100,9 +100,10 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     else:
         output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
         
-    content_prefix = ""
-    if hasattr(message, 'media_type') and message.media_type:
-        content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
+    # Always show the message ID so callers can reply to (quote) any
+    # message, not just media ones.
+    media_label = f"{message.media_type} - " if getattr(message, 'media_type', None) else ""
+    content_prefix = f"[{media_label}Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
@@ -622,7 +623,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         if 'conn' in locals():
             conn.close()
 
-def send_message(recipient: str, message: str, mentioned_jid: list = None) -> Tuple[bool, str]:
+def send_message(recipient: str, message: str, mentioned_jid: list = None, quoted_message_id: str = None, quoted_participant: str = None) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -635,16 +636,23 @@ def send_message(recipient: str, message: str, mentioned_jid: list = None) -> Tu
         }
         if mentioned_jid:
             payload["mentioned_jid"] = mentioned_jid
+        if quoted_message_id:
+            payload["quoted_message_id"] = quoted_message_id
+        if quoted_participant:
+            payload["quoted_participant"] = quoted_participant
         
         response = requests.post(url, json=payload)
         
         # Check if the request was successful
         if response.status_code == 200:
             result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
+            status = result.get("message", "Unknown response")
+            if result.get("message_id"):
+                status += f" (message_id: {result['message_id']})"
+            return result.get("success", False), status
         else:
             return False, f"Error: HTTP {response.status_code} - {response.text}"
-            
+
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:
@@ -663,7 +671,7 @@ def get_group_participants(group_jid: str) -> dict:
     except Exception as e:
         return {"success": False, "message": f"Unexpected error: {str(e)}"}
 
-def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
+def send_file(recipient: str, media_path: str, quoted_message_id: str = None, quoted_participant: str = None) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -680,6 +688,10 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
             "recipient": recipient,
             "media_path": media_path
         }
+        if quoted_message_id:
+            payload["quoted_message_id"] = quoted_message_id
+        if quoted_participant:
+            payload["quoted_participant"] = quoted_participant
         
         response = requests.post(url, json=payload)
         

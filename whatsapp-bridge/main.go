@@ -32,8 +32,8 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // sendTimedOut is set by sendWhatsAppMessage when the WhatsApp call hit its deadline.
@@ -251,8 +251,9 @@ func extractTextContent(msg *waProto.Message) string {
 
 // SendMessageResponse represents the response for the send message API
 type SendMessageResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Success   bool   `json:"success"`
+	Message   string `json:"message"`
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // SendMessageRequest represents the request body for the send message API
@@ -261,12 +262,98 @@ type SendMessageRequest struct {
 	Message      string   `json:"message"`
 	MediaPath    string   `json:"media_path,omitempty"`
 	MentionedJid []string `json:"mentioned_jid,omitempty"`
+	// QuotedMessageID, when set, sends this message as a reply quoting the
+	// stored message with that ID in the recipient chat (WhatsApp "reply").
+	QuotedMessageID string `json:"quoted_message_id,omitempty"`
+	// QuotedParticipant optionally overrides the quoted message author's JID
+	// (e.g. for LID-addressed group senders). Derived from the store if empty.
+	QuotedParticipant string `json:"quoted_participant,omitempty"`
+}
+
+// quotedMessage is a stored message loaded for building a reply quote.
+type quotedMessage struct {
+	sender    string
+	content   string
+	isFromMe  bool
+	mediaType string
+	filename  string
+	url       string
+	mediaKey  []byte
+	fileSHA   []byte
+	fileEnc   []byte
+	fileLen   uint64
+}
+
+func (store *MessageStore) getMessageForQuote(id, chatJID string) (*quotedMessage, error) {
+	var q quotedMessage
+	var mediaType, filename, url sql.NullString
+	err := store.db.QueryRow(
+		"SELECT sender, content, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length FROM messages WHERE id = ? AND chat_jid = ?",
+		id, chatJID,
+	).Scan(&q.sender, &q.content, &q.isFromMe, &mediaType, &filename, &url, &q.mediaKey, &q.fileSHA, &q.fileEnc, &q.fileLen)
+	if err != nil {
+		return nil, err
+	}
+	q.mediaType, q.filename, q.url = mediaType.String, filename.String, url.String
+	return &q, nil
+}
+
+// buildQuotedContext builds the ContextInfo that makes a sent message a
+// WhatsApp reply to the stored message quotedID in chatJID. ownJID is the
+// account's own JID, used when quoting a message sent by the account itself.
+func buildQuotedContext(store *MessageStore, chatJID types.JID, quotedID, participantOverride, ownJID string) (*waProto.ContextInfo, error) {
+	q, err := store.getMessageForQuote(quotedID, chatJID.String())
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("quoted message %s not found in chat %s; refusing to send without the quote", quotedID, chatJID.String())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("loading quoted message: %v", err)
+	}
+
+	participant := participantOverride
+	if participant == "" {
+		switch {
+		case q.isFromMe:
+			participant = ownJID
+		case chatJID.Server == types.GroupServer:
+			participant = q.sender + "@" + types.DefaultUserServer
+		default:
+			participant = chatJID.String()
+		}
+	}
+	if participant == "" {
+		return nil, fmt.Errorf("could not determine author of quoted message %s", quotedID)
+	}
+
+	quoted := &waProto.Message{}
+	switch q.mediaType {
+	case "image":
+		quoted.ImageMessage = &waProto.ImageMessage{Caption: proto.String(q.content), Mimetype: proto.String("image/jpeg"), URL: proto.String(q.url), MediaKey: q.mediaKey, FileSHA256: q.fileSHA, FileEncSHA256: q.fileEnc, FileLength: proto.Uint64(q.fileLen)}
+	case "video":
+		quoted.VideoMessage = &waProto.VideoMessage{Caption: proto.String(q.content), Mimetype: proto.String("video/mp4"), URL: proto.String(q.url), MediaKey: q.mediaKey, FileSHA256: q.fileSHA, FileEncSHA256: q.fileEnc, FileLength: proto.Uint64(q.fileLen)}
+	case "audio":
+		quoted.AudioMessage = &waProto.AudioMessage{Mimetype: proto.String("audio/ogg; codecs=opus"), URL: proto.String(q.url), MediaKey: q.mediaKey, FileSHA256: q.fileSHA, FileEncSHA256: q.fileEnc, FileLength: proto.Uint64(q.fileLen)}
+	case "document":
+		quoted.DocumentMessage = &waProto.DocumentMessage{Title: proto.String(q.filename), Caption: proto.String(q.content), Mimetype: proto.String("application/octet-stream"), URL: proto.String(q.url), MediaKey: q.mediaKey, FileSHA256: q.fileSHA, FileEncSHA256: q.fileEnc, FileLength: proto.Uint64(q.fileLen)}
+	default:
+		if q.content == "" {
+			return nil, fmt.Errorf("quoted message %s has no stored content to quote", quotedID)
+		}
+		quoted.Conversation = proto.String(q.content)
+	}
+
+	return &waProto.ContextInfo{
+		StanzaID:      proto.String(quotedID),
+		Participant:   proto.String(participant),
+		QuotedMessage: quoted,
+	}, nil
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentionedJid []string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, req SendMessageRequest) (bool, string, string) {
+	recipient, message, mediaPath, mentionedJid := req.Recipient, req.Message, req.MediaPath, req.MentionedJid
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return false, "Not connected to WhatsApp", ""
 	}
 
 	// Create JID for recipient
@@ -280,7 +367,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
 		}
 	} else {
 		// Create JID from phone number
@@ -290,6 +377,26 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 	}
 
+	// Build reply quote context up front so a bad quoted ID fails before
+	// any upload or send happens.
+	var contextInfo *waProto.ContextInfo
+	if req.QuotedMessageID != "" {
+		ownJID := ""
+		if client.Store.ID != nil {
+			ownJID = client.Store.ID.ToNonAD().String()
+		}
+		contextInfo, err = buildQuotedContext(messageStore, recipientJID, req.QuotedMessageID, req.QuotedParticipant, ownJID)
+		if err != nil {
+			return false, err.Error(), ""
+		}
+	}
+	if len(mentionedJid) > 0 {
+		if contextInfo == nil {
+			contextInfo = &waProto.ContextInfo{}
+		}
+		contextInfo.MentionedJID = mentionedJid
+	}
+
 	msg := &waProto.Message{}
 
 	// Check if we have media to send
@@ -297,7 +404,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
+			return false, fmt.Sprintf("Error reading media file: %v", err), ""
 		}
 
 		// Determine media type and mime type based on file extension
@@ -351,7 +458,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			sendTimedOut.Store(true)
 		}
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return false, fmt.Sprintf("Error uploading media: %v", err), ""
 		}
 
 		fmt.Println("Media uploaded", resp)
@@ -360,6 +467,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		switch mediaType {
 		case whatsmeow.MediaImage:
 			msg.ImageMessage = &waProto.ImageMessage{
+				ContextInfo:   contextInfo,
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -381,13 +489,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), ""
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
 			}
 
 			msg.AudioMessage = &waProto.AudioMessage{
+				ContextInfo:   contextInfo,
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
 				DirectPath:    &resp.DirectPath,
@@ -401,6 +510,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaVideo:
 			msg.VideoMessage = &waProto.VideoMessage{
+				ContextInfo:   contextInfo,
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -412,6 +522,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
+				ContextInfo:   contextInfo,
 				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
@@ -423,12 +534,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		}
-	} else if len(mentionedJid) > 0 {
+	} else if contextInfo != nil {
 		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
-			Text: proto.String(message),
-			ContextInfo: &waProto.ContextInfo{
-				MentionedJID: mentionedJid,
-			},
+			Text:        proto.String(message),
+			ContextInfo: contextInfo,
 		}
 	} else {
 		msg.Conversation = proto.String(message)
@@ -437,17 +546,17 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	// Send message
 	sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer sendCancel()
-	_, err = client.SendMessage(sendCtx, recipientJID, msg)
+	resp, err := client.SendMessage(sendCtx, recipientJID, msg)
 	if err != nil && (errors.Is(err, context.DeadlineExceeded) || sendCtx.Err() != nil) {
 		sendTimedOut.Store(true)
-		return false, fmt.Sprintf("Send timed out after 30s (connection stale; bridge is reconnecting). It was probably NOT delivered: check the chat before resending. Error: %v", err)
+		return false, fmt.Sprintf("Send timed out after 30s (connection stale; bridge is reconnecting). It was probably NOT delivered: check the chat before resending. Error: %v", err), ""
 	}
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	return true, fmt.Sprintf("Message sent to %s", recipient), resp.ID
 }
 
 // Extract media info from a message
@@ -776,12 +885,12 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	// Handler for sending messages
 	http.HandleFunc("/api/button", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Recipient string `json:"recipient"`
-			ButtonID  string `json:"button_id"`
-			Text      string `json:"text"`
-			QuotedID  string `json:"quoted_id"`
+			Recipient    string `json:"recipient"`
+			ButtonID     string `json:"button_id"`
+			Text         string `json:"text"`
+			QuotedID     string `json:"quoted_id"`
 			QuotedSender string `json:"quoted_sender"`
-			Kind      string `json:"kind"`
+			Kind         string `json:"kind"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -851,7 +960,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		// Send the message (reconnect first if the link looks stale; fail fast on timeout)
 		ensureFreshConnection(client, waLog.Stdout("Client", "INFO", true))
 		sendTimedOut.Store(false)
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.MentionedJid)
+		success, message, sentID := sendWhatsAppMessage(client, messageStore, req)
 		if sendTimedOut.Load() {
 			noteSendTimeout(client, waLog.Stdout("Client", "INFO", true))
 		}
@@ -866,8 +975,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		// Send response
 		json.NewEncoder(w).Encode(SendMessageResponse{
-			Success: success,
-			Message: message,
+			Success:   success,
+			Message:   message,
+			MessageID: sentID,
 		})
 	})
 

@@ -1,4 +1,10 @@
 *.db
 claude_desktop_config.json
-whatsapp.logwhatsapp-bridge/whatsapp-client
+whatsapp.log
+whatsapp-bridge/whatsapp-client
 whatsapp-bridge/store/
+# Local backup copies
+*.bak-*
+*.pre-multitarget
+*.pre-fix*
+*.orig-*
